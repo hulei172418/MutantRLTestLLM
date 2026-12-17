@@ -17,4 +17,4 @@ This table links each baseline to its paper and upstream resources. The local di
 
 Third-party implementations of ChatTester are available from [jstzwj/ChatTester](https://github.com/jstzwj/ChatTester) and [ZJU-ACES-ISE/ChatTester](https://github.com/ZJU-ACES-ISE/ChatTester).
 
-The [original anonymous HITS artifact](https://anonymous.4open.science/r/SlicePromptTest4J-6CF1/) was inaccessible when we checked. The HITS row links to the third-party implementation used in this project.
+The [original HITS artifact](https://anonymous.4open.science/r/SlicePromptTest4J-6CF1/) was inaccessible when we checked. The HITS row links to the third-party implementation used in this project
