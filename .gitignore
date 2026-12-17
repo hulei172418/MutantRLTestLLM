@@ -25,3 +25,29 @@ docs/
 *.rar
 *.zip
 *.7z
+
+Baselines/adapters-cn
+Baselines/注意事项.txt
+Baselines/README_CN.md
+README-zh.md
+
+/Baselines/runs/
+/Baselines/data/target_manifest.jsonl
+/Baselines/data/mutant_total.xlsx
+/Baselines/adapters/common/java-tools/target/
+/Baselines/configs/llm.properties
+/Baselines/configs/java.properties
+/Baselines/analysis/*.md
+
+TIMING_EVENTS.md
+
+# Original baseline implementations and datasets
+/Baselines/sources/
+/Baselines/ReferencePapers/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local development settings
+.vscode/

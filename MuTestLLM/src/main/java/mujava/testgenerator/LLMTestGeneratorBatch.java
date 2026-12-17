@@ -56,6 +56,7 @@ import mujava.testgenerator.tools.Request;
 import mujava.testgenerator.tools.RequestValidator;
 import mujava.testgenerator.tools.Result;
 import mujava.testgenerator.tools.SemanticTestRejector;
+import mujava.testgenerator.tools.TimestampEventLogger;
 import mujava.util.MuJavaPathConfig;
 import org.json.JSONObject;
 import org.json.JSONArray;
@@ -772,6 +773,7 @@ public final class LLMTestGeneratorBatch {
                                             LlmRuntimeConfig runtimeConfig,
                                             RLPipelineConfig rlConfig,
                                             BanditPolicy banditPolicy) {
+        String timingSpan = TimestampEventLogger.begin(request, "task_part_prepare", 0);
         EvidenceAction action = EvidenceAction.BASELINE;
         EvidenceState state = null;
         try {
@@ -824,6 +826,8 @@ public final class LLMTestGeneratorBatch {
             result.targetStatus = classifyGenerationExceptionStatus(e);
             result.failureReason = generationFailurePrefix(result.targetStatus) + oneLine(exceptionMessageChain(e));
             return PreparedTask.failed(request, state, action, result);
+        } finally {
+            TimestampEventLogger.end(request, "task_part_prepare", timingSpan, 0);
         }
     }
 
@@ -839,6 +843,7 @@ public final class LLMTestGeneratorBatch {
         EvidenceAction action = prepared == null ? EvidenceAction.BASELINE : prepared.action;
         EvidenceState state = prepared == null ? null : prepared.state;
         Request request = prepared == null ? null : prepared.request;
+        String timingSpan = TimestampEventLogger.begin(request, "task_part_complete", 0);
         double reward = 0.0d;
         try {
             Result result;
@@ -927,6 +932,8 @@ public final class LLMTestGeneratorBatch {
             annotateFailureAnalysis(request, state, action, result, prepared, failureFeedbackLogger);
             persistResultArtifacts(result);
             return new TaskOutcome(result, state, action, reward);
+        } finally {
+            TimestampEventLogger.end(request, "task_part_complete", timingSpan, 0);
         }
     }
 
@@ -1248,6 +1255,7 @@ public final class LLMTestGeneratorBatch {
             }
             return;
         }
+        String executionSpan = TimestampEventLogger.begin(request, "target_execution", result.regenerationRound);
         try {
             TestRunner9_MultiProcess_batched.SingleMutantRunResult single =
                     TestRunner9_MultiProcess_batched.runSingleLlmMutantTest(
@@ -1277,6 +1285,8 @@ public final class LLMTestGeneratorBatch {
             result.targetStatus = Result.STATUS_TASK_CRASHED;
             result.failureReason = oneLine(String.valueOf(t.getMessage() == null ? t : t.getMessage()));
             result.timedOut = containsTimeout(result.failureReason);
+        } finally {
+            TimestampEventLogger.end(request, "target_execution", executionSpan, result.regenerationRound);
         }
     }
 
@@ -1403,12 +1413,17 @@ public final class LLMTestGeneratorBatch {
         result.methodSignature = request.methodSignature;
         result.mutantName = request.mutantName;
 
+        String evidenceSpan = TimestampEventLogger.begin(request, "evidence", 0);
         long t0 = System.nanoTime();
-        if (evidence == null) {
-            JSONObject fullJson = new JSONObject(FileTextUtils.readUtf8(Paths.get(request.outputJsonPath)));
-            evidence = PromptEvidence.fromFullOutput(fullJson);
+        try {
+            if (evidence == null) {
+                JSONObject fullJson = new JSONObject(FileTextUtils.readUtf8(Paths.get(request.outputJsonPath)));
+                evidence = PromptEvidence.fromFullOutput(fullJson);
+            }
+            result.timing.evidenceMillis += elapsedMillis(t0);
+        } finally {
+            TimestampEventLogger.end(request, "evidence", evidenceSpan, 0);
         }
-        result.timing.evidenceMillis += elapsedMillis(t0);
         result.equivalenceSuspicion = evidence != null && evidence.hasEquivalenceSuspicion();
         result.equivalenceReason = evidence == null ? "" : safe(evidence.equivalenceSuspicionReason());
 
@@ -1507,26 +1522,25 @@ public final class LLMTestGeneratorBatch {
                 Math.max(1, request.maxLlmApiAttempts)
         );
 
+        String promptSpan = TimestampEventLogger.begin(request, "prompt", 0);
         t0 = System.nanoTime();
-        PromptBudgetProfile initialProfile = PromptBudgetPolicy.resolve(
-                runtimeConfig,
-                0,
-                "",
-                null
-        );
-        String prompt = options != null && options.initialPromptOverride != null
-                ? options.initialPromptOverride
-                : InitialPromptBuilder.build(request, evidence, testSetName);
-        if (options != null && options.initialPromptOverride == null) {
-            prompt = HistoricalReferencePromptBuilder.appendForInitial(prompt, options.historicalReferences);
+        PromptBudgetProfile initialProfile;
+        String prompt;
+        try {
+            initialProfile = PromptBudgetPolicy.resolve(runtimeConfig, 0, "", null);
+            prompt = options != null && options.initialPromptOverride != null
+                    ? options.initialPromptOverride
+                    : InitialPromptBuilder.build(request, evidence, testSetName);
+            if (options != null && options.initialPromptOverride == null) {
+                prompt = HistoricalReferencePromptBuilder.appendForInitial(prompt, options.historicalReferences);
+            }
+            prompt = EvidenceAwarePromptBudgeter.enforce(
+                    prompt, initialProfile, result.taskId,
+                    options != null && options.promptPhase != null ? options.promptPhase : "initial");
+            result.timing.promptMillis += elapsedMillis(t0);
+        } finally {
+            TimestampEventLogger.end(request, "prompt", promptSpan, 0);
         }
-        prompt = EvidenceAwarePromptBudgeter.enforce(
-                prompt,
-                initialProfile,
-                result.taskId,
-                options != null && options.promptPhase != null ? options.promptPhase : "initial"
-        );
-        result.timing.promptMillis += elapsedMillis(t0);
         result.promptChars = prompt.length();
         writeText(promptFile, prompt);
 
@@ -1547,21 +1561,18 @@ public final class LLMTestGeneratorBatch {
 
         Path responseFile = reportRoot.resolve(artifactBaseName + "__response_0.json");
         LlmCallResult llmResult;
-        if (options != null && options.forceFreshInitialCall) {
-            llmResult = generateFreshLlmResponse(
-                    client,
-                    prompt,
-                    responseFile,
-                    initialProfile.getMaxOutputTokens()
-            );
-        } else {
-            llmResult = generateOrReuseLlmResponse(
-                    client,
-                    prompt,
-                    responseFile,
-                    runtimeConfig.isForceRegenerate(),
-                    initialProfile.getMaxOutputTokens()
-            );
+        String llmSpan = TimestampEventLogger.begin(request, "llm_call", 0);
+        try {
+            if (options != null && options.forceFreshInitialCall) {
+                llmResult = generateFreshLlmResponse(
+                        client, prompt, responseFile, initialProfile.getMaxOutputTokens());
+            } else {
+                llmResult = generateOrReuseLlmResponse(
+                        client, prompt, responseFile, runtimeConfig.isForceRegenerate(),
+                        initialProfile.getMaxOutputTokens());
+            }
+        } finally {
+            TimestampEventLogger.end(request, "llm_call", llmSpan, 0);
         }
         seed.lastLlmResult = llmResult;
         result.timing.llmMillis += llmResult.elapsedMillis;
@@ -1625,6 +1636,7 @@ public final class LLMTestGeneratorBatch {
 
         if (candidateCode != null && !candidateCode.trim().isEmpty() && lastCompileError.isEmpty()) {
             writeText(seed.javaFile, candidateCode);
+            String compileSpan = TimestampEventLogger.begin(request, "compile", 0);
             long t0 = System.nanoTime();
             try {
                 GeneratedTestCompiler.compile(
@@ -1651,44 +1663,43 @@ public final class LLMTestGeneratorBatch {
                 result.timing.compileCalls++;
                 lastCompileError = String.valueOf(compileFailure.getMessage());
                 writeText(seed.reportRoot.resolve(seed.artifactBaseName + "__compile_error_0.txt"), lastCompileError);
+            } finally {
+                TimestampEventLogger.end(request, "compile", compileSpan, 0);
             }
         }
 
         for (int attempt = 1; !result.compiled && seed.client != null && attempt <= request.maxRepairRounds; attempt++) {
             rounds++;
+            String repairPromptSpan = TimestampEventLogger.begin(request, "repair_prompt", attempt);
             long t0 = System.nanoTime();
-            PromptBudgetProfile repairProfile = PromptBudgetPolicy.resolve(
-                    runtimeConfig,
-                    attempt,
-                    lastCompileError,
-                    lastLlmResult
-            );
-            String repairPrompt = RepairPromptBuilder.build(
-                    request,
-                    evidence,
-                    seed.testSetName,
-                    candidateCode,
-                    lastCompileError
-            );
-            repairPrompt = HistoricalReferencePromptBuilder.appendForRepair(
-                    repairPrompt,
-                    options == null ? Collections.<SuccessTestReference>emptyList() : options.historicalReferences);
-            repairPrompt = EvidenceAwarePromptBudgeter.enforce(
-                    repairPrompt,
-                    repairProfile,
-                    result.taskId,
-                    buildRepairPhaseLabel(options, attempt)
-            );
-            result.timing.repairPromptMillis += elapsedMillis(t0);
+            PromptBudgetProfile repairProfile;
+            String repairPrompt;
+            try {
+                repairProfile = PromptBudgetPolicy.resolve(
+                        runtimeConfig, attempt, lastCompileError, lastLlmResult);
+                repairPrompt = RepairPromptBuilder.build(
+                        request, evidence, seed.testSetName, candidateCode, lastCompileError);
+                repairPrompt = HistoricalReferencePromptBuilder.appendForRepair(
+                        repairPrompt,
+                        options == null ? Collections.<SuccessTestReference>emptyList() : options.historicalReferences);
+                repairPrompt = EvidenceAwarePromptBudgeter.enforce(
+                        repairPrompt, repairProfile, result.taskId,
+                        buildRepairPhaseLabel(options, attempt));
+                result.timing.repairPromptMillis += elapsedMillis(t0);
+            } finally {
+                TimestampEventLogger.end(request, "repair_prompt", repairPromptSpan, attempt);
+            }
             writeText(seed.reportRoot.resolve(seed.artifactBaseName + "__repair_" + attempt + "_prompt.txt"), repairPrompt);
 
             Path responseFile = seed.reportRoot.resolve(seed.artifactBaseName + "__response_" + attempt + ".json");
-            LlmCallResult llmResult = generateFreshLlmResponse(
-                    seed.client,
-                    repairPrompt,
-                    responseFile,
-                    repairProfile.getMaxOutputTokens()
-            );
+            String repairLlmSpan = TimestampEventLogger.begin(request, "llm_call", attempt);
+            LlmCallResult llmResult;
+            try {
+                llmResult = generateFreshLlmResponse(
+                        seed.client, repairPrompt, responseFile, repairProfile.getMaxOutputTokens());
+            } finally {
+                TimestampEventLogger.end(request, "llm_call", repairLlmSpan, attempt);
+            }
             result.timing.llmMillis += llmResult.elapsedMillis;
             result.timing.llmCalls++;
             result.timing.llmCacheHit = result.timing.llmCacheHit || llmResult.cacheHit;
@@ -1729,6 +1740,7 @@ public final class LLMTestGeneratorBatch {
             }
 
             writeText(seed.javaFile, candidateCode);
+            String compileSpan = TimestampEventLogger.begin(request, "compile", attempt);
             t0 = System.nanoTime();
             try {
                 GeneratedTestCompiler.compile(
@@ -1755,6 +1767,8 @@ public final class LLMTestGeneratorBatch {
                 result.timing.compileCalls++;
                 lastCompileError = String.valueOf(compileFailure.getMessage());
                 writeText(seed.reportRoot.resolve(seed.artifactBaseName + "__compile_error_" + attempt + ".txt"), lastCompileError);
+            } finally {
+                TimestampEventLogger.end(request, "compile", compileSpan, attempt);
             }
         }
 

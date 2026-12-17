@@ -21,6 +21,8 @@ import static mujava.cmd.TestRunner9_MultiProcess_batched.*;
 import mujava.testgenerator.tools.ExecutionTimingLogger;
 import mujava.testgenerator.tools.LlmRuntimeConfig;
 import mujava.testgenerator.tools.LlmRuntimeConfigLoader;
+import mujava.testgenerator.tools.Request;
+import mujava.testgenerator.tools.TimestampEventLogger;
 
 /**
  * Excel-driven LLM test execution/evaluation driver.
@@ -593,6 +595,13 @@ public final class LLMTestExecutor {
 
     public static EvaluationResult evaluateTargetClass(EvaluationRequest request,
             List<ExcelMutantRow> rows) throws Exception {
+        Request timingRequest = new Request();
+        timingRequest.resultModuleHome = request.resultModuleHome;
+        timingRequest.targetClassName = request.targetClassName;
+        timingRequest.methodSignature = request.methodSignatureFilter;
+        timingRequest.taskId = "posthoc_executor";
+        String evaluationSpan = TimestampEventLogger.begin(timingRequest, "posthoc_evaluation", 0);
+        try {
         long evaluateStartedAt = ExecutionTimingLogger.now();
         validate(request);
 
@@ -650,7 +659,12 @@ public final class LLMTestExecutor {
         if (RUN_TARGET_LEVEL_BY_DEFAULT) {
             System.out.println("[PHASE] target-level begin");
             long targetStartedAt = ExecutionTimingLogger.now();
-            runTargetLevelVerification(request, result);
+            String targetSpan = TimestampEventLogger.begin(timingRequest, "posthoc_target_verification", 0);
+            try {
+                runTargetLevelVerification(request, result);
+            } finally {
+                TimestampEventLogger.end(timingRequest, "posthoc_target_verification", targetSpan, 0);
+            }
             ExecutionTimingLogger.logSince("executor.targetLevelVerification", targetStartedAt,
                     "target=" + result.targetClassName
                             + " method=" + safeStr(result.methodSignatureFilter)
@@ -664,7 +678,12 @@ public final class LLMTestExecutor {
         if (RUN_SUITE_LEVEL_BY_DEFAULT) {
             System.out.println("[PHASE] suite-level begin");
             long suiteStartedAt = ExecutionTimingLogger.now();
-            runSuiteLevelVerification(request, result);
+            String suiteSpan = TimestampEventLogger.begin(timingRequest, "posthoc_suite_verification", 0);
+            try {
+                runSuiteLevelVerification(request, result);
+            } finally {
+                TimestampEventLogger.end(timingRequest, "posthoc_suite_verification", suiteSpan, 0);
+            }
             ExecutionTimingLogger.logSince("executor.suiteLevelVerification", suiteStartedAt,
                     "target=" + result.targetClassName
                             + " method=" + safeStr(result.methodSignatureFilter)
@@ -687,6 +706,9 @@ public final class LLMTestExecutor {
                         + " generatedTests=" + result.generatedTestCount);
 
         return result;
+        } finally {
+            TimestampEventLogger.end(timingRequest, "posthoc_evaluation", evaluationSpan, 0);
+        }
     }
 
     public static EvaluationResult evaluateTargetClass(EvaluationRequest request) throws Exception {
